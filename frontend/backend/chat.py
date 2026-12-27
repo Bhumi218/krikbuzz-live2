@@ -1,6 +1,7 @@
 
 import asyncio
 import json
+import re
 from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, HTTPException, Depends
@@ -8,11 +9,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from pymongo.errors import PyMongoError
 
-from database import (
-    chat_collection,
-    matches_collection
-)
-
+from database import chat_collection, matches_collection
 from auth import get_current_user
 from websocket_manager import manager
 from ai_service import moderate_chat_message
@@ -63,7 +60,7 @@ def make_json_safe(data):
 
 
 # =====================================
-# HELPER: FIND MATCH
+# FIND MATCH
 # =====================================
 
 def find_match(match_id):
@@ -77,32 +74,37 @@ def find_match(match_id):
 
 
 # =====================================
-# RATE LIMITING
+# BASIC LOCAL MODERATION
 # =====================================
 
-def check_rate_limit(user_id):
+def local_moderation(message: str) -> bool:
 
-    cutoff_time = (
-        datetime.now(timezone.utc)
-        - timedelta(seconds=TIME_WINDOW)
-    ).isoformat()
+    text = message.strip()
 
-    recent_messages = chat_collection.count_documents({
+    if not text:
+        return False
 
-        "user_id": user_id,
+    # Block repeated-character spam
+    if re.search(r"(.)\1{14,}", text):
+        return False
 
-        "created_at": {
-            "$gte": cutoff_time
-        }
+    # Block repeated words / obvious flooding
+    words = text.lower().split()
 
-    })
+    if len(words) >= 8 and len(set(words)) <= 2:
+        return False
 
-    if recent_messages >= MAX_MESSAGES:
+    # Basic contact-detail protection
+    if re.search(r"\b[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b", text):
+        return False
 
-        raise HTTPException(
-            status_code=429,
-            detail="Maximum 5 messages allowed in 10 seconds."
-        )
+    if re.search(r"\b(?:https?://|www\.)\S+", text, re.IGNORECASE):
+        return False
+
+    if re.search(r"\b\d{10,13}\b", text):
+        return False
+
+    return True
 
 
 # =====================================
@@ -120,7 +122,7 @@ async def moderate_with_retry(message: str):
                 message
             )
 
-            return bool(result)
+            return bool(result), "ai"
 
         except Exception as error:
 
@@ -140,14 +142,15 @@ async def moderate_with_retry(message: str):
             )
 
             if not temporary_error:
-                raise
+                break
 
             if attempt < MAX_RETRIES - 1:
                 await asyncio.sleep(2)
 
-    raise RuntimeError(
-        "Gemini moderation unavailable after retries."
-    )
+    # Gemini unavailable: use local fallback
+    print("Using basic local chat moderation.")
+
+    return local_moderation(message), "local"
 
 
 # =====================================
@@ -170,12 +173,8 @@ def get_messages(match_id: str = "demo"):
 
     messages = list(
         chat_collection.find(
-            {
-                "match_id": match_id
-            },
-            {
-                "_id": 0
-            }
+            {"match_id": match_id},
+            {"_id": 0}
         )
         .sort("created_at", -1)
         .limit(50)
@@ -183,10 +182,8 @@ def get_messages(match_id: str = "demo"):
 
     messages.reverse()
 
-    safe_messages = make_json_safe(messages)
-
     return JSONResponse(
-        content=safe_messages
+        content=make_json_safe(messages)
     )
 
 
@@ -203,8 +200,6 @@ async def send_message(
     match_id = data.match_id.strip()
     message_text = data.message.strip()
 
-    # Validate message
-
     if not message_text:
 
         raise HTTPException(
@@ -219,8 +214,6 @@ async def send_message(
             detail="Message cannot exceed 500 characters."
         )
 
-    # Check match
-
     match = find_match(match_id)
 
     if not match:
@@ -232,37 +225,36 @@ async def send_message(
 
     user_id = str(user["_id"])
 
-    # Check rate limit
-
     check_rate_limit(user_id)
 
     # =================================
-    # GEMINI AI MODERATION
+    # AI + LOCAL MODERATION
     # =================================
 
     try:
 
-        is_allowed = await moderate_with_retry(
+        is_allowed, moderation_mode = await moderate_with_retry(
             message_text
+        )
+
+        print(
+            f"Chat moderation mode: {moderation_mode}"
         )
 
     except Exception as error:
 
-        print(
-            "GEMINI MODERATION FINAL ERROR:",
-            repr(error)
-        )
+        print("CHAT MODERATION ERROR:", repr(error))
 
         raise HTTPException(
             status_code=503,
-            detail="AI moderation is temporarily unavailable. Please try again later."
+            detail="Chat moderation is temporarily unavailable."
         )
 
     if not is_allowed:
 
         raise HTTPException(
             status_code=422,
-            detail="Message blocked by AI moderation."
+            detail="Message blocked by chat moderation."
         )
 
     # =================================
@@ -274,15 +266,10 @@ async def send_message(
     chat_message = {
 
         "match_id": match_id,
-
         "user_id": user_id,
-
         "user_name": str(user.get("name", "Unknown")),
-
         "user_role": str(user.get("role", "user")),
-
         "message": message_text,
-
         "created_at": created_at
     }
 
@@ -300,10 +287,7 @@ async def send_message(
 
     except PyMongoError as error:
 
-        print(
-            "CHAT DATABASE ERROR:",
-            repr(error)
-        )
+        print("CHAT DATABASE ERROR:", repr(error))
 
         raise HTTPException(
             status_code=500,
@@ -311,7 +295,7 @@ async def send_message(
         )
 
     # =================================
-    # CONVERT TO JSON SAFE DATA
+    # JSON SAFE DATA
     # =================================
 
     safe_chat_message = make_json_safe(
@@ -353,3 +337,32 @@ async def send_message(
     return JSONResponse(
         content=make_json_safe(response_data)
     )
+
+
+# =====================================
+# RATE LIMITING
+# =====================================
+
+def check_rate_limit(user_id):
+
+    cutoff_time = (
+        datetime.now(timezone.utc)
+        - timedelta(seconds=TIME_WINDOW)
+    ).isoformat()
+
+    recent_messages = chat_collection.count_documents({
+
+        "user_id": user_id,
+
+        "created_at": {
+            "$gte": cutoff_time
+        }
+
+    })
+
+    if recent_messages >= MAX_MESSAGES:
+
+        raise HTTPException(
+            status_code=429,
+            detail="Maximum 5 messages allowed in 10 seconds."
+        )

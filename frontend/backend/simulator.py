@@ -1,6 +1,7 @@
 
 import asyncio
 import random
+import time
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -25,6 +26,11 @@ MAX_OVERS = 20
 MAX_WICKETS = 10
 
 COMMENTARY_TIMEOUT = 8
+
+# Gemini quota cooldown
+AI_COMMENTARY_COOLDOWN = 7200  # 2 hours
+
+_ai_commentary_disabled_until = 0
 
 RUNS_OPTIONS = [0, 1, 2, 3, 4, 6]
 
@@ -146,17 +152,14 @@ def reset_completed_demo_match():
 
     with prediction_lock:
 
-        # Delete only demo match balls
         balls_result = balls_collection.delete_many({
             "match_id": DEMO_MATCH_ID
         })
 
-        # Delete only demo match over predictions
         predictions_result = over_predictions_collection.delete_many({
             "match_id": DEMO_MATCH_ID
         })
 
-        # Reset only the demo match
         matches_collection.update_one(
             {
                 "$or": [
@@ -168,40 +171,29 @@ def reset_completed_demo_match():
                 "$set": {
                     "id": DEMO_MATCH_ID,
                     "match_id": DEMO_MATCH_ID,
-
                     "score": "0/0",
                     "runs": 0,
                     "wickets": 0,
                     "overs": "0.0",
                     "run_rate": 0,
-
                     "status": "LIVE",
-
                     "innings": 1,
                     "current_innings": 1,
-
                     "batting_team": match.get(
                         "team1", "India"
                     ),
-
                     "bowling_team": match.get(
                         "team2", "Australia"
                     ),
-
                     "target": None,
-
                     "first_innings_score": None,
                     "second_innings_score": None,
-
                     "batsman_stats": {},
                     "bowler_stats": {},
-
                     "simulation_state": None,
-
                     "winner": None,
                     "result": None,
                     "completed_at": None,
-
                     "updated_at": datetime.now(timezone.utc)
                 }
             }
@@ -264,6 +256,7 @@ def score_completed_over(
     scored_count = 0
 
     for prediction in predictions:
+
         predicted_bucket = prediction.get(
             "bucket",
             prediction.get("predicted_bucket", "")
@@ -311,11 +304,6 @@ def reconcile_completed_overs(
     match_id,
     innings_number
 ):
-    """
-    Server restart ke baad completed overs ki
-    pending prediction scoring recover karta hai.
-    """
-
     balls = list(
         balls_collection.find({
             "match_id": match_id,
@@ -332,6 +320,7 @@ def reconcile_completed_overs(
     results = []
 
     for over_number in sorted(over_numbers):
+
         result = score_completed_over(
             match_id,
             innings_number,
@@ -382,7 +371,7 @@ def fallback_commentary(
 
 
 # =====================================
-# AI COMMENTARY
+# AI COMMENTARY WITH QUOTA FALLBACK
 # =====================================
 
 async def generate_commentary(
@@ -391,6 +380,8 @@ async def generate_commentary(
     wicket,
     extra_type
 ):
+    global _ai_commentary_disabled_until
+
     fallback = fallback_commentary(
         batsman,
         runs,
@@ -398,7 +389,12 @@ async def generate_commentary(
         extra_type
     )
 
+    # Skip Gemini while quota cooldown is active
+    if time.monotonic() < _ai_commentary_disabled_until:
+        return fallback
+
     try:
+
         commentary = await asyncio.wait_for(
             asyncio.to_thread(
                 generate_ball_commentary,
@@ -421,11 +417,33 @@ async def generate_commentary(
         return commentary[:250]
 
     except asyncio.TimeoutError:
-        print("AI Commentary Timeout. Using fallback.")
+
+        print("AI Commentary timeout. Using fallback.")
         return fallback
 
     except Exception as error:
+
+        error_text = repr(error).upper()
+
         print("AI Commentary Error:", repr(error))
+
+        # Detect Gemini quota exhaustion
+        if (
+            "429" in error_text
+            or "RESOURCE_EXHAUSTED" in error_text
+            or "QUOTA" in error_text
+        ):
+
+            _ai_commentary_disabled_until = (
+                time.monotonic() + AI_COMMENTARY_COOLDOWN
+            )
+
+            print(
+                "Gemini quota exhausted. "
+                "AI commentary disabled for 2 hours. "
+                "Using fallback commentary."
+            )
+
         return fallback
 
 
@@ -610,9 +628,7 @@ async def simulate_delivery(match_id, innings):
     faced_ball = True
     running_runs = 0
 
-    # =================================
     # DELIVERY RESULT
-    # =================================
 
     if is_extra:
 
@@ -655,18 +671,14 @@ async def simulate_delivery(match_id, innings):
 
     total_runs = batter_runs + extra_runs
 
-    # =================================
     # BOWLER CONCEDED RUNS
-    # =================================
 
     if extra_type in ["bye", "leg_bye"]:
         conceded_runs = 0
     else:
         conceded_runs = total_runs
 
-    # =================================
     # UPDATE STATISTICS
-    # =================================
 
     update_batsman_stats(
         innings,
@@ -683,18 +695,14 @@ async def simulate_delivery(match_id, innings):
         wicket
     )
 
-    # =================================
     # UPDATE SCORE
-    # =================================
 
     innings["runs"] += total_runs
 
     if legal_ball:
         innings["legal_balls"] += 1
 
-    # =================================
     # HANDLE WICKET
-    # =================================
 
     if wicket:
 
@@ -725,9 +733,7 @@ async def simulate_delivery(match_id, innings):
                 innings["striker"]
             )
 
-    # =================================
     # OVER COMPLETION
-    # =================================
 
     over_completed = (
         legal_ball
@@ -746,16 +752,12 @@ async def simulate_delivery(match_id, innings):
             f"{(innings['legal_balls'] // 6) % 5 + 1}"
         )
 
-    # =================================
     # GENERATE SEQUENCE
-    # =================================
 
     seq = get_next_sequence(match_id)
     ball_number = innings["legal_balls"]
 
-    # =================================
     # AI COMMENTARY
-    # =================================
 
     commentary = await generate_commentary(
         batsman,
@@ -766,9 +768,7 @@ async def simulate_delivery(match_id, innings):
 
     created_at = datetime.now(timezone.utc)
 
-    # =================================
     # BALL DATA
-    # =================================
 
     ball_data = {
         "match_id": match_id,
@@ -794,9 +794,7 @@ async def simulate_delivery(match_id, innings):
         "created_at": created_at
     }
 
-    # =================================
     # PREDICTION / BALL SAVE LOCK
-    # =================================
 
     with prediction_lock:
 
@@ -810,9 +808,7 @@ async def simulate_delivery(match_id, innings):
             "LIVE"
         )
 
-    # =================================
     # WEBSOCKET EVENT
-    # =================================
 
     ball_event = {
         **ball_data,
@@ -832,9 +828,7 @@ async def simulate_delivery(match_id, innings):
         }
     )
 
-    # =================================
     # SCORE COMPLETED OVER
-    # =================================
 
     if over_completed:
 
@@ -905,22 +899,18 @@ async def simulate_balls():
                 await asyncio.sleep(5)
                 continue
 
-            # =================================
             # AUTO RESET COMPLETED DEMO MATCH
-            # =================================
 
             if match.get("status") == "COMPLETED":
 
                 reset_completed_demo_match()
 
-                # Fresh match state load karo
                 match = get_match(DEMO_MATCH_ID)
 
                 if not match:
                     await asyncio.sleep(5)
                     continue
 
-                # Reset ke baad fresh innings start hogi
                 print("Starting fresh demo match.")
 
             team1 = match.get("team1", "India")
@@ -931,9 +921,7 @@ async def simulate_balls():
 
             first_innings_score = None
 
-            # =================================
             # RESTORE SAVED INNINGS
-            # =================================
 
             if (
                 match_status == "LIVE"
@@ -957,9 +945,7 @@ async def simulate_balls():
                     format_overs(innings["legal_balls"])
                 )
 
-            # =================================
-            # START SECOND INNINGS AFTER BREAK
-            # =================================
+            # START SECOND INNINGS
 
             elif match_status == "INNINGS_BREAK":
 
@@ -981,9 +967,7 @@ async def simulate_balls():
                     "LIVE"
                 )
 
-            # =================================
             # START NEW FIRST INNINGS
-            # =================================
 
             else:
 
@@ -1001,18 +985,14 @@ async def simulate_balls():
 
                 print("Starting a new demo match.")
 
-            # =================================
             # RECOVER COMPLETED OVER SCORING
-            # =================================
 
             reconcile_completed_overs(
                 DEMO_MATCH_ID,
                 innings["innings"]
             )
 
-            # =================================
             # FIRST INNINGS
-            # =================================
 
             if innings["innings"] == 1:
 
@@ -1062,8 +1042,6 @@ async def simulate_balls():
 
                 await asyncio.sleep(5)
 
-                # Initialize second innings
-
                 innings = create_innings(
                     team2,
                     team1,
@@ -1078,9 +1056,7 @@ async def simulate_balls():
                     "LIVE"
                 )
 
-            # =================================
             # SECOND INNINGS
-            # =================================
 
             if innings["innings"] == 2:
 
@@ -1115,9 +1091,7 @@ async def simulate_balls():
 
                     await asyncio.sleep(BALL_INTERVAL)
 
-            # =================================
             # FINAL RESULT
-            # =================================
 
             result = get_match_result(
                 first_innings_score,
@@ -1166,8 +1140,6 @@ async def simulate_balls():
                 "Demo match completed:",
                 result["result"]
             )
-
-            # Next outer loop automatically resets the demo match
 
         except asyncio.CancelledError:
             raise
